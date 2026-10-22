@@ -184,11 +184,6 @@ namespace pipewire {
         pw_context_destroy(context);
         context = nullptr;
       }
-      // Release pipewire file descriptor
-      if (fd >= 0) {
-        BOOST_LOG(debug) << "[pipewire] Close pipewire_fd"sv;
-        close(fd);
-      }
       // Release pipewire thread loop
       BOOST_LOG(debug) << "[pipewire] Stop PW thread loop"sv;
       pw_thread_loop_unlock(loop);
@@ -225,6 +220,34 @@ namespace pipewire {
     }
 
     /**
+     * @brief Check and log whether the active session will require Sunshine to perform pacing.
+     *
+     * @param requested_framerate The framerate that we requested.
+     * @param requested_delay The delay corresponding to the requested framerate.
+     * @return True when Sunshine pacing is required.
+     */
+    bool is_pacing_required(AVRational requested_framerate, std::chrono::nanoseconds requested_delay) {
+      AVRational negotiated_rate =
+        {
+          static_cast<int32_t>(stream_data.format.info.raw.max_framerate.num),
+          static_cast<int32_t>(stream_data.format.info.raw.max_framerate.denom)
+      };
+      int rate_comparison = av_cmp_q(negotiated_rate, requested_framerate);
+      bool variable_rate = negotiated_rate.num == 0 && negotiated_rate.den == 1;
+      bool pacing_required = variable_rate || rate_comparison > 0;
+
+      if (!variable_rate && rate_comparison < 0) {
+        BOOST_LOG(warning)
+          << "[pipewire] Sunshine frame pacing: disabled (negotiated rate lower than requested rate)"sv;
+      } else {
+        BOOST_LOG(info) << "[pipewire] Sunshine frame pacing: "sv
+                        << (pacing_required ? std::format("enabled ({}ms)", std::chrono::duration<double, std::milli>(requested_delay).count()) : "disabled (event-driven capture)");
+      }
+
+      return pacing_required;
+    }
+
+    /**
      * @brief Set frame ready.
      *
      * @param ready Whether the PipeWire frame is ready for capture.
@@ -236,14 +259,14 @@ namespace pipewire {
     /**
      * @brief Initialize PipeWire core objects and optional stream negotiation.
      *
-     * @param stream_fd Stream fd.
+     * @param stream_fd Stream fd, or -1 to connect to the local PipeWire daemon. init() takes it over: PipeWire closes it
+     *                  after a successful connection, and init() closes it when the connection could not be set up.
      * @param stream_node Stream node.
      * @param stream_object_serial Stream object serial.
      * @param shared_state Shared state.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
     int init(const int stream_fd, const uint32_t stream_node, const uint64_t stream_object_serial, std::shared_ptr<shared_state_t> shared_state) {
-      fd = stream_fd;
       node = stream_node;
       object_serial = stream_object_serial;
       stream_data.shared = std::move(shared_state);
@@ -252,20 +275,30 @@ namespace pipewire {
       BOOST_LOG(debug) << "[pipewire] Setup PW context"sv;
       context = pw_context_new(pw_thread_loop_get_loop(loop), nullptr, 0);
       if (context) {
-        BOOST_LOG(debug) << "[pipewire] Connect PW context to fd"sv;
-        if (fd >= 0) {
-          core = pw_context_connect_fd(context, fd, nullptr, 0);
+        if (stream_fd >= 0) {
+          BOOST_LOG(debug) << "[pipewire] Connect PW core on fd "sv << stream_fd;
+          core = pw_context_connect_fd(context, stream_fd, nullptr, 0);
         } else {
+          BOOST_LOG(debug) << "[pipewire] Connect PW local core"sv;
           core = pw_context_connect(context, nullptr, 0);
         }
         if (core) {
           pw_core_add_listener(core, &core_listener, &core_events, nullptr);
         } else {
           BOOST_LOG(debug) << "[pipewire] Failed to connect to PW core. Error: "sv << errno << "(" << strerror(errno) << ")"sv;
+          // A failed pw_context_connect_fd() leaves the fd open
+          if (stream_fd >= 0) {
+            close(stream_fd);
+          }
+          pw_thread_loop_unlock(loop);
           return -1;
         }
       } else {
         BOOST_LOG(debug) << "[pipewire] Failed to setup PW context. Error: "sv << errno << "(" << strerror(errno) << ")"sv;
+        if (stream_fd >= 0) {
+          close(stream_fd);
+        }
+        pw_thread_loop_unlock(loop);
         return -1;
       }
 
@@ -332,7 +365,7 @@ namespace pipewire {
         // Connection via pipewire object serial if it is supported and the serial is valid (lower 32-bits != SPA_ID_INVALID, see also PW_KEY_OBJECT_SERIAL docs)
         if (SUNSHINE_USE_PIPEWIRE_OBJECT_SERIAL && (object_serial & SPA_ID_INVALID) != SPA_ID_INVALID) {
           pw_properties_setf(props, PW_KEY_TARGET_OBJECT, "%" PRIu64, object_serial);
-          BOOST_LOG(debug) << "[pipewire] Connect PW stream - fd: "sv << fd << " object serial: "sv << object_serial;
+          BOOST_LOG(debug) << "[pipewire] Connect PW stream on object serial: "sv << object_serial;
           result = pw_stream_connect(stream_data.stream, PW_DIRECTION_INPUT, PW_ID_ANY, (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params.data(), n_params);
           if (result < 0) {
             // Unset object serial for retry with node id
@@ -343,7 +376,7 @@ namespace pipewire {
         }
         // Connection via legacy (and deprecated) pipewire node id
         if (result < 0) {
-          BOOST_LOG(debug) << "[pipewire] Connect PW stream - fd: "sv << fd << " node: "sv << node;
+          BOOST_LOG(debug) << "[pipewire] Connect PW stream on node: "sv << node;
           result = pw_stream_connect(stream_data.stream, PW_DIRECTION_INPUT, node, (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params.data(), n_params);
         }
       }
@@ -367,21 +400,230 @@ namespace pipewire {
     }
 
     /**
+     * @brief Compositors that require version-based checks for optimal stream setup.
+     */
+    enum class compositor_type_e {
+      unknown,  ///< Unknown
+      gnome,  ///< GNOME Shell is a proxy for Mutter.
+      kwin  ///< KWin
+    };
+
+    /**
+     * @brief Compositor type and version information.
+     */
+    struct compositor_version_t {
+      compositor_type_e type = compositor_type_e::unknown;  ///< Compositor type (gnome, kde...).
+      std::vector<int> version;  ///< Compositor version.
+    };
+
+    /**
+     * @brief Fetch compositor type and version for processing.
+     *
+     * @return A struct containing the compositor type and version.
+     */
+    static compositor_version_t get_running_compositor() {
+      using enum compositor_type_e;
+
+      if (auto version = get_running_compositor_version(kwin); !version.empty()) {
+        return {kwin, std::move(version)};
+      }
+
+      if (auto version = get_running_compositor_version(gnome); !version.empty()) {
+        return {gnome, std::move(version)};
+      }
+
+      return {};
+    }
+
+    /**
+     * @brief Fetch compositor version information using DBus calls.
+     *
+     * @param compositor_type The compositor we should attempt to fetch version information for.
+     * @return A vector with 2-3 elements containing the major.minor.micro versions or an empty vector if the version could not be determined.
+     */
+    static std::vector<int> get_running_compositor_version(enum compositor_type_e compositor_type) {
+#if !GLIB_CHECK_VERSION(2, 74, 0)
+      // Compatibility for Ubuntu 22.04 (Glib 2.72)
+      constexpr auto G_REGEX_DEFAULT = static_cast<GRegexCompileFlags>(0);
+      constexpr auto G_REGEX_MATCH_DEFAULT = static_cast<GRegexMatchFlags>(0);
+#endif
+      auto conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+      std::vector<int> result;
+
+      if (!conn) {
+        return result;
+      }
+
+      const gchar *version_regex;
+      GVariant *reply;
+
+      using enum compositor_type_e;
+      if (compositor_type == kwin) {
+        version_regex = "KWin version: ([0-9]+)\\.([0-9]+)\\.([0-9]+)";
+        reply = g_dbus_connection_call_sync(
+          conn,
+          "org.kde.KWin",
+          "/KWin",
+          "org.kde.KWin",
+          "supportInformation",
+          nullptr,
+          G_VARIANT_TYPE("(s)"),
+          G_DBUS_CALL_FLAGS_NONE,
+          -1,
+          nullptr,
+          nullptr
+        );
+      } else {
+        version_regex = "([0-9]+)\\.([0-9]+)(?:\\.([0-9]+))?";
+        reply = g_dbus_connection_call_sync(
+          conn,
+          "org.gnome.Shell",
+          "/org/gnome/Shell",
+          "org.freedesktop.DBus.Properties",
+          "Get",
+          g_variant_new("(ss)", "org.gnome.Shell", "ShellVersion"),
+          G_VARIANT_TYPE("(v)"),
+          G_DBUS_CALL_FLAGS_NONE,
+          -1,
+          nullptr,
+          nullptr
+        );
+      }
+
+      if (!reply) {
+        g_clear_object(&conn);
+        return result;
+      }
+
+      g_autofree gchar *version_str = nullptr;
+
+      if (compositor_type == kwin) {
+        g_variant_get(reply, "(s)", &version_str);
+      } else {
+        GVariant *inner_variant = nullptr;
+        g_variant_get(reply, "(v)", &inner_variant);
+        if (inner_variant) {
+          version_str = g_variant_dup_string(inner_variant, nullptr);
+          g_variant_unref(inner_variant);
+        }
+      }
+
+      if (!version_str) {
+        g_variant_unref(reply);
+        g_clear_object(&conn);
+        return result;
+      }
+
+      if (auto *regex = g_regex_new(version_regex, G_REGEX_DEFAULT, G_REGEX_MATCH_DEFAULT, nullptr); regex) {
+        GMatchInfo *match_info = nullptr;
+        g_regex_match(regex, version_str, G_REGEX_MATCH_DEFAULT, &match_info);
+
+        if (g_match_info_matches(match_info)) {
+          g_autofree const gchar *major = g_match_info_fetch(match_info, 1);
+          g_autofree const gchar *minor = g_match_info_fetch(match_info, 2);
+          g_autofree const gchar *micro = g_match_info_fetch(match_info, 3);
+
+          if (major) {
+            result.emplace_back(std::atoi(major));
+          }
+          if (minor) {
+            result.emplace_back(std::atoi(minor));
+          }
+          if (micro && *micro != '\0') {
+            result.emplace_back(std::atoi(micro));
+          }
+        }
+        g_match_info_free(match_info);
+        g_regex_unref(regex);
+      }
+
+      g_variant_unref(reply);
+      g_clear_object(&conn);
+      return result;
+    }
+
+    /**
+     * @brief Determine if Pipewire's pts metadata is suitable for client pacing based on compositor type/version whitelist.
+     *
+     * @param compositor Struct containing compositor type and version.
+     * @param selected_display_name Name of display - specifically the connector type - such as DP-1, HDMI-1, etc.
+     * @return True if pts metadata is suitable.
+     */
+    static bool use_pipewire_pts(const compositor_version_t &compositor, const std::string &selected_display_name) {
+      // KWin: use Pipewire pts metadata for versions 6.7.80+ (6.8 beta) or newer.
+      // Mutter: use Pipewire pts metadata for Mutter 51 onwards, but pts is reliable only for virtual monitors (Meta-).
+      // All other cases: don't use Pipewire pts metadata directly.
+
+      bool use_pts = false;
+      bool using_virtual_monitor = false;
+
+      using enum compositor_type_e;
+      switch (compositor.type) {
+        case gnome:
+          using_virtual_monitor = selected_display_name.starts_with("Meta-");
+          use_pts = (using_virtual_monitor && compositor.version[0] >= 51);
+          break;
+        case kwin:
+          use_pts = (compositor.version[0] > 6 || (compositor.version[0] == 6 && (compositor.version[1] > 7 || (compositor.version[1] == 7 && compositor.version[2] > 79))));
+          break;
+        default:
+          break;
+      }
+
+      BOOST_LOG(info) << "[pipewire] Using frame_timestamp (pts) metadata source: "sv
+                      << (use_pts ? "Pipewire (via compositor)" : PROJECT_NAME);
+      return use_pts;
+    }
+
+    /**
+     * @brief Determine if the active compositor is suited for variable rate capture based on type/version whitelist.
+     *
+     * @param compositor Struct containing the compositor type and version.
+     * @return True if variable rate capture is suitable.
+     */
+    static bool
+      use_variable_rate(const compositor_version_t &compositor) {
+      // If the active compositor is KWin, request variable rate (0, 1) capture for versions 5.x-6.7.79 (up to 6.7 stable series).
+      // Issue: KWin <=6.7 has a ~3% fixed-rate pacing deficit vs the requested framerate; variable rate avoids this and prioritizes gaming smoothness.
+      //        KWin 6.7 regresses variable rate (desktop animations run at half speed, but doesn't affect in-game pacing). Ref: https://bugs.kde.org/show_bug.cgi?id=524129
+      // Issue: KWin 6.8 still has desktop animation pacing issues with variable rate, but fixes the 3% fixed-rate pacing deficit. Fixed-rate pacing has
+      //        new regression tied to 'commit-timing'/VK_KHR_present_timing support when Vsync/FIFO is enabled. Ref: https://bugs.kde.org/show_bug.cgi?id=525619
+      // Summary: KWin 5.5-6.6 have excellent (variable) pacing. KWin 6.7 has poor desktop animation pacing (variable) but good game pacing.
+      //          KWin 6.8+ will have good overall (fixed) pacing if #525619 can be resolved, otherwise we will update docs advising to disable VSync in games.
+
+      // All other compositors (including Mutter) will default to variable rate.
+      bool variable_rate = true;
+
+      using enum compositor_type_e;
+      if (compositor.type == kwin) {
+        variable_rate = (compositor.version[0] == 5 || (compositor.version[0] == 6 && (compositor.version[1] < 7 || (compositor.version[1] == 7 && compositor.version[2] < 80))));
+      }
+
+      return variable_rate;
+    }
+
+    /**
      * @brief Copy PipeWire metadata into the Sunshine image descriptor.
      *
      * @param img_descriptor Image descriptor receiving timestamps, sequence, and damage flags.
      * @param buf Raw byte buffer used for serialization.
      */
     static void fill_img_metadata(egl::img_descriptor_t *img_descriptor, struct spa_buffer *buf) {
-      img_descriptor->frame_timestamp = std::chrono::steady_clock::now();
-
       struct spa_meta_header *h = static_cast<struct spa_meta_header *>(
         spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*h))
       );
+
+      img_descriptor->seq.reset();
+      img_descriptor->pts.reset();
       if (h) {
         img_descriptor->seq = h->seq;
-        img_descriptor->pts = h->pts;
+        if (h->pts > 0) {
+          img_descriptor->pts = h->pts;
+        }
       }
+      img_descriptor->frame_timestamp = (img_descriptor->pts.has_value() && prefer_pipewire_pts) ?
+                                          std::chrono::steady_clock::time_point(std::chrono::nanoseconds(img_descriptor->pts.value())) :
+                                          std::chrono::steady_clock::now();
 
       if (buf->n_datas > 0) {
         img_descriptor->pw_flags = buf->datas[0].chunk->flags;
@@ -462,13 +704,15 @@ namespace pipewire {
       negotiate_maxframerate_ = negotiate_maxframerate;
     }
 
+    inline static std::atomic prefer_pipewire_pts {false};  ///< Whether the session should directly passthrough Pipewire pts metadata for client pacing.
+    inline static std::atomic negotiate_variable_rate {true};  ///< Whether the session should request variable rate (maxFrameRate = 0/1) capture.
+
   private:
     struct pw_thread_loop *loop;
     struct pw_context *context;
     struct pw_core *core;
     struct spa_hook core_listener;
     struct stream_data_t stream_data;
-    int fd;
     uint32_t node;
     uint64_t object_serial;
     bool negotiate_maxframerate_ = true;
@@ -522,11 +766,11 @@ namespace pipewire {
       return static_cast<struct spa_pod *>(spa_pod_builder_pop(b, &object_frame));
     }
 
-    static void on_core_info_cb([[maybe_unused]] void *user_data, const struct pw_core_info *pw_info) {
+    static void on_core_info_cb([[maybe_unused]] void *user_data, const struct pw_core_info *pw_info) {  // NOSONAR(cpp:S5008): PipeWire event callbacks require a void pointer for user data.
       BOOST_LOG(info) << "[pipewire] Connected to pipewire version "sv << pw_info->version;
     }
 
-    static void on_core_error_cb([[maybe_unused]] void *user_data, const uint32_t id, const int seq, [[maybe_unused]] int res, const char *message) {
+    static void on_core_error_cb([[maybe_unused]] void *user_data, const uint32_t id, const int seq, [[maybe_unused]] int res, const char *message) {  // NOSONAR(cpp:S5008): PipeWire event callbacks require a void pointer for user data.
       BOOST_LOG(info) << "[pipewire] Pipewire Error, id:"sv << id << " seq:"sv << seq << " message: "sv << message;
     }
 
@@ -536,7 +780,7 @@ namespace pipewire {
       .error = on_core_error_cb,
     };
 
-    static void on_stream_state_changed(void *user_data, enum pw_stream_state old, enum pw_stream_state state, const char *err_msg) {
+    static void on_stream_state_changed(void *user_data, enum pw_stream_state old, enum pw_stream_state state, const char *err_msg) {  // NOSONAR(cpp:S5008): PipeWire event callbacks require a void pointer for user data.
       if (err_msg != nullptr) {
         BOOST_LOG(info) << "[pipewire] PipeWire stream error '" << err_msg << "' on state: " << pw_stream_state_as_string(old)
                         << " -> " << pw_stream_state_as_string(state);
@@ -581,7 +825,7 @@ namespace pipewire {
       }
     }
 
-    static void on_process(void *user_data) {
+    static void on_process(void *user_data) {  // NOSONAR(cpp:S5008): PipeWire event callbacks require a void pointer for user data.
       const auto d = static_cast<struct stream_data_t *>(user_data);
       struct pw_buffer *b = nullptr;
 
@@ -633,7 +877,7 @@ namespace pipewire {
       d->frame_cv.notify_one();
     }
 
-    static void on_param_changed(void *user_data, uint32_t id, const struct spa_pod *param) {
+    static void on_param_changed(void *user_data, uint32_t id, const struct spa_pod *param) {  // NOSONAR(cpp:S5008): PipeWire event callbacks require a void pointer for user data.
       const auto d = static_cast<struct stream_data_t *>(user_data);
 
       d->current_buffer = nullptr;
@@ -656,9 +900,10 @@ namespace pipewire {
       BOOST_LOG(info) << "[pipewire] Color primaries: "sv << d->format.info.raw.color_primaries;
       BOOST_LOG(info) << "[pipewire] Transfer function: "sv << d->format.info.raw.transfer_function;
       if (d->format.info.raw.max_framerate.num == 0 && d->format.info.raw.max_framerate.denom == 1) {
-        BOOST_LOG(info) << "[pipewire] Framerate (from compositor): 0/1 (variable rate capture)";
+        BOOST_LOG(info) << "[pipewire] Compositor negotiated frame rate: 0/1 (variable rate capture)"sv;
       } else {
-        BOOST_LOG(info) << "[pipewire] Framerate (from compositor): "sv << d->format.info.raw.framerate.num << "/"sv << d->format.info.raw.framerate.denom
+        BOOST_LOG(info) << "[pipewire] Compositor negotiated frame rate: "sv
+                        << d->format.info.raw.framerate.num << "/"sv << d->format.info.raw.framerate.denom
                         << ", max: "sv << d->format.info.raw.max_framerate.num << "/"sv << d->format.info.raw.max_framerate.denom;
       }
 
@@ -815,19 +1060,18 @@ namespace pipewire {
       // calculate frame interval we should capture at
       delay = ::video::capture_frame_interval(config);
 
-      // WORKAROUND: if the active compositor is KWin, request variable rate (0, 1) capture only for versions 5.x-6.7.x.
-      // Ref: https://bugs.kde.org/show_bug.cgi?id=524129
-      // Also negotiate variable rate for all other compositors. Mutter's variable rate pacing is superior.
-      const static std::vector<int> kwin_version = get_running_kwin_version();
-      const static bool negotiate_variable_rate = kwin_version.empty() || (kwin_version[0] == 5 || (kwin_version[0] == 6 && kwin_version[1] < 8));
+      const static auto compositor = pipewire.get_running_compositor();
 
-      const AVRational fps = (negotiate_variable_rate ? AVRational {0, 1} : ::video::framerate_to_rational(config));
+      // Determine if variable rate should be negotiated based on compositor type/versioning.
+      pipewire.negotiate_variable_rate = pipewire.use_variable_rate(compositor);
+
+      const AVRational fps = (pipewire.negotiate_variable_rate ? AVRational {0, 1} : ::video::framerate_to_rational(config));
       if (fps.den != 1) {
-        BOOST_LOG(info) << "[pipewire] Requested frame rate [" << fps.num << "/" << fps.den << ", approx. " << av_q2d(fps) << " fps]";
+        BOOST_LOG(info) << "[pipewire] Requested frame rate: "sv << fps.num << "/"sv << fps.den << ", approx. "sv << av_q2d(fps) << " fps"sv;
       } else if (fps.num == 0 && fps.den == 1) {
-        BOOST_LOG(info) << "[pipewire] Requested variable rate capture [host pacing: " << std::chrono::duration<double, std::milli>(delay).count() << "ms]";
+        BOOST_LOG(info) << "[pipewire] Requested variable frame rate (Sunshine pacing required: "sv << std::chrono::duration<double, std::milli>(delay).count() << "ms)"sv;
       } else {
-        BOOST_LOG(info) << "[pipewire] Requested frame rate [" << fps.num << "fps]";
+        BOOST_LOG(info) << "[pipewire] Requested frame rate: "sv << fps.num << "fps"sv;
       }
       this->target_framerate = fps;
       mem_type = hwdevice_type;
@@ -848,6 +1092,9 @@ namespace pipewire {
 
       // Verify or update display parameters for streaming to ensure absolute touch inputs work as expected
       verify_and_update_display_parameters();
+
+      // Determine if pts metadata should be sourced from Pipewire or sampled by Sunshine at time of capture.
+      pipewire.prefer_pipewire_pts = pipewire.use_pipewire_pts(compositor, display_name);
 
       if (!shared_state) {
         shared_state = std::make_shared<shared_state_t>();
@@ -959,7 +1206,7 @@ namespace pipewire {
       img->serial = std::numeric_limits<decltype(img->serial)>::max();
       img->data = nullptr;
       img->data_owned = false;
-      std::fill_n(img->sd.fds, 4, -1);
+      img->sd.fds.fill(-1);
 
       return img;
     }
@@ -974,14 +1221,27 @@ namespace pipewire {
       return false;  // Return to default stream dead handling.
     }
 
+    /**
+     * @brief Capture PipeWire frames until capture stops or the stream needs reinitialization.
+     *
+     * @param push_captured_image_cb Callback receiving a captured image or a capture timeout.
+     * @param pull_free_image_cb Callback providing an available image buffer.
+     * @param cursor Whether the cursor should be included in the captured image.
+     * @return Final capture status reported to the streaming pipeline.
+     */
     platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+      using enum platf::capture_e;
+
       auto next_frame = std::chrono::steady_clock::now();
 
       if (pipewire.ensure_stream(mem_type, width, height, target_framerate, dmabuf_infos.data(), n_dmabuf_infos, display_is_nvidia) < 0) {
         BOOST_LOG(error) << "[pipewire] Failed to ensure pipewire stream. capture() failed with error.";
-        return platf::capture_e::error;
+        return capture_error;
       }
       sleep_overshoot_logger.reset();
+
+      // Check if pacing is required
+      bool pacing_required = pipewire.is_pacing_required(target_framerate, delay);
 
       while (true) {
         // Check if PipeWire signaled a dead stream
@@ -992,44 +1252,37 @@ namespace pipewire {
           }
           // Re-init the capture if the stream is dead for any other reason
           BOOST_LOG(warning) << "[pipewire] PipeWire stream disconnected. Forcing session reset."sv;
-          return platf::capture_e::reinit;
+          return reinit;
         }
 
-        // Advance to (or catch up with) next delay interval
-        auto now = std::chrono::steady_clock::now();
-        while (next_frame < now) {
-          next_frame += delay;
-        }
-
-        if (next_frame > now) {
-          std::this_thread::sleep_until(next_frame);
-          sleep_overshoot_logger.first_point(next_frame);
-          sleep_overshoot_logger.second_point_now_and_log();
+        // Use unpaced event driven capture when possible
+        if (pacing_required) {
+          platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
         }
 
         std::shared_ptr<platf::img_t> img_out;
         switch (const auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor)) {
-          case platf::capture_e::reinit:
-          case platf::capture_e::error:
-          case platf::capture_e::interrupted:
+          case reinit:
+          case capture_error:
+          case interrupted:
             pipewire.frame_cv().notify_all();
             return status;
-          case platf::capture_e::timeout:
+          case timeout:
             if (!pull_free_image_cb(img_out)) {
               // Detect if shutdown is pending
               BOOST_LOG(debug) << "[pipewire] PipeWire: timeout -> shutdown pending -> interrupt nudge";
               pipewire.frame_cv().notify_all();
-              return platf::capture_e::interrupted;
+              return interrupted;
             }
             if (!push_captured_image_cb(std::move(img_out), false)) {
               BOOST_LOG(debug) << "[pipewire] PipeWire: timeout -> !push_captured_image_cb -> ok";
-              return platf::capture_e::ok;
+              return ok;
             }
             break;
-          case platf::capture_e::ok:
+          case ok:
             if (!push_captured_image_cb(std::move(img_out), true)) {
               BOOST_LOG(debug) << "[pipewire] PipeWire: ok -> !push_captured_image_cb -> ok";
-              return platf::capture_e::ok;
+              return ok;
             }
             break;
           default:
@@ -1038,7 +1291,7 @@ namespace pipewire {
         }
       }
 
-      return platf::capture_e::ok;
+      return ok;
     }
 
     /**
@@ -1150,89 +1403,6 @@ namespace pipewire {
       }
 
       return false;
-    }
-
-    /**
-     * Fetch the currently running KWin version (if available from its DBUS support information method)
-     *
-     * @return A vector with 3 elements containing KWin's major.minor.micro version or an empty vector if KWin's version could not be determined
-     */
-    static std::vector<int> get_running_kwin_version() {
-#if !GLIB_CHECK_VERSION(2, 74, 0)
-      // Compatibility for Ubuntu 22.04 (Glib 2.72)
-      constexpr auto G_REGEX_DEFAULT = static_cast<GRegexCompileFlags>(0);
-      constexpr auto G_REGEX_MATCH_DEFAULT = static_cast<GRegexMatchFlags>(0);
-#endif
-      auto conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
-      std::vector<int> result;
-
-      if (!conn) {
-        return result;
-      }
-
-      auto reply = g_dbus_connection_call_sync(
-        conn,
-        "org.kde.KWin",
-        "/KWin",
-        "org.kde.KWin",
-        "supportInformation",
-        nullptr,
-        G_VARIANT_TYPE("(s)"),
-        G_DBUS_CALL_FLAGS_NONE,
-        -1,
-        nullptr,
-        nullptr
-      );
-
-      if (!reply) {
-        g_clear_object(&conn);
-        return result;
-      }
-
-      g_autofree gchar *support_info = nullptr;
-      g_variant_get(reply, "(s)", &support_info);
-
-      if (!support_info) {
-        g_variant_unref(reply);
-        g_clear_object(&conn);
-        return result;
-      }
-
-      auto *regex = g_regex_new(
-        "KWin version: ([0-9]+)\\.([0-9]+)\\.([0-9]+)",
-        G_REGEX_DEFAULT,
-        G_REGEX_MATCH_DEFAULT,
-        nullptr
-      );
-
-      if (!regex) {
-        g_variant_unref(reply);
-        g_clear_object(&conn);
-        return result;
-      }
-
-      GMatchInfo *match_info = nullptr;
-      g_regex_match(regex, support_info, G_REGEX_MATCH_DEFAULT, &match_info);
-
-      if (g_match_info_matches(match_info)) {
-        g_autofree const gchar *major =
-          g_match_info_fetch(match_info, 1);
-        g_autofree const gchar *minor =
-          g_match_info_fetch(match_info, 2);
-        g_autofree const gchar *micro =
-          g_match_info_fetch(match_info, 3);
-
-        result.emplace_back(std::atoi(major));
-        result.emplace_back(std::atoi(minor));
-        result.emplace_back(std::atoi(micro));
-      }
-
-      g_match_info_free(match_info);
-      g_regex_unref(regex);
-      g_variant_unref(reply);
-      g_clear_object(&conn);
-
-      return result;
     }
 
   private:

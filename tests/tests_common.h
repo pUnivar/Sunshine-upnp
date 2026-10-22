@@ -1,8 +1,16 @@
 /**
  * @file tests/tests_common.h
- * @brief Common declarations.
+ * @brief Common GoogleTest support, BaseTest fixtures, and Sunshine test helpers.
+ *
+ * Include this header from Sunshine tests instead of including GoogleTest directly. The shared test support
+ * makes TEST use BaseTest so tests receive common setup, teardown, and output capture.
  */
 #pragma once
+
+// standard includes
+#include <memory>
+#include <string>
+#include <utility>
 
 // Suppress false positive warnings in Boost.Asio on some GCC versions (particularly Arch Linux)
 // These are known false positives in Boost.Asio's basic_resolver_results.hpp
@@ -12,7 +20,10 @@
   #pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
+// lib includes
 #include <lizardbyte/common/testing.h>
+
+// local includes
 #include <src/globals.h>
 #include <src/logging.h>
 #include <src/platform/common.h>

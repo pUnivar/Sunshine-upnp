@@ -8,6 +8,9 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <regex>
@@ -21,6 +24,7 @@
 // lib includes
 #include <miniupnpc/miniupnpc.h>
 #include <miniupnpc/upnpcommands.h>
+#include <nlohmann/json.hpp>
 
 #ifdef _WIN32
   // platform includes
@@ -31,13 +35,16 @@
 // local includes
 #include "config.h"
 #include "confighttp.h"
+#include "crypto.h"
 #include "globals.h"
+#include "httpcommon.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "upnp.h"
+#include "upnp_leases.h"
 #include "utility.h"
 
 using namespace std::literals;
@@ -224,20 +231,104 @@ namespace upnp {
   }
 
   /**
-   * @brief Check whether a port mapping is one of Sunshine's own entries.
-   *
-   * @details The description is the only ownership marker exposed by the
-   * UPnP port-mapping APIs. Require the expected internal port as well so a
-   * manually created entry using a Sunshine port but a different destination
-   * cannot be removed accidentally.
-   *
-   * @param mapping Mapping Sunshine is trying to create.
-   * @param internal_port Existing mapping's internal port.
-   * @param description Existing mapping's description.
-   * @return `true` when the existing entry matches Sunshine's mapping.
+   * @brief Return the key shared by the on-disk ledger and the active registration set.
+   * @param mapping Requested port tuple.
+   * @return Protocol and external port.
    */
-  static bool is_sunshine_mapping(const mapping_t &mapping, const std::string_view internal_port, const std::string_view description) {
-    return internal_port == mapping.port.lan && description == mapping.description;
+  static std::string lease_key(const mapping_t &mapping) {
+    return mapping.port.proto + "/" + mapping.port.wan;
+  }
+
+  using leases_t = std::map<std::string, lease_t>;  ///< At most one historical record per configured tuple.
+
+  /**
+   * @brief Read only well-formed, tagged registrations for the current port set.
+   * @param path Sidecar next to the Sunshine state file.
+   * @param mappings Configured ports.
+   * @return Previous records, empty on a missing or unreadable sidecar.
+   */
+  static leases_t read_leases(const std::filesystem::path &path, const std::vector<mapping_t> &mappings) {
+    leases_t leases;
+    std::ifstream input(path);
+    if (!input) {
+      return leases;
+    }
+    const auto records = nlohmann::json::parse(input, nullptr, false);
+    if (!records.is_object()) {
+      BOOST_LOG(warning) << "Ignoring malformed UPnP lease history"sv;
+      return leases;
+    }
+
+    for (const auto &mapping : mappings) {
+      const auto key = lease_key(mapping);
+      const auto it = records.find(key);
+      if (it == records.end() || !it->is_array() || it->size() != 3 || !std::ranges::all_of(*it, [](const auto &field) {
+            return field.is_string();
+          })) {
+        continue;
+      }
+      const auto &row = *it;
+      const auto tag = row.at(2).get<std::string>();
+      if (tag.size() != 12 || tag.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        continue;
+      }
+      leases.emplace(key, lease_t {row.at(0).get<std::string>(), row.at(1).get<std::string>(), mapping.description + " #" + tag});
+    }
+    return leases;
+  }
+
+  /**
+   * @brief Atomically replace the small UPnP sidecar without touching credentials or pairing state.
+   * @param path Sidecar path.
+   * @param leases Last known registrations.
+   * @return Whether the replace succeeded.
+   */
+  static bool save_leases(const std::filesystem::path &path, const leases_t &leases) {
+    auto records = nlohmann::json::object();
+    for (const auto &[key, lease] : leases) {
+      records[key] = {lease.gateway, lease.client, lease.description.substr(lease.description.size() - 12)};
+    }
+    auto temp = path;
+    temp += ".tmp";
+    std::ofstream output(temp, std::ios::trunc);
+    if (!output) {
+      return false;
+    }
+    output << records.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    output.close();
+    if (!output) {
+      return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(temp, path, ec);
+    return !ec;
+  }
+
+  /**
+   * @brief Resolve the local route to the SOAP endpoint without sending a packet.
+   * @param url IGD control URL.
+   * @return Selected local IPv4, or empty if the route could not be confirmed.
+   */
+  static std::string control_source(const char *url) {
+    using boost::asio::ip::udp;
+    const auto host = http::url_get_host(url);
+    if (host.empty()) {
+      return {};
+    }
+    boost::asio::io_context io;
+    boost::system::error_code ec;
+    udp::resolver resolver(io);
+    const auto endpoints = resolver.resolve(udp::v4(), host, "80", ec);
+    if (ec || endpoints.empty()) {
+      return {};
+    }
+    udp::socket socket(io);
+    socket.connect(endpoints.begin()->endpoint(), ec);
+    if (ec) {
+      return {};
+    }
+    const auto endpoint = socket.local_endpoint(ec);
+    return ec ? std::string {} : endpoint.address().to_string();
   }
 
 #ifdef _WIN32
@@ -428,6 +519,8 @@ namespace upnp {
     return UPNPCOMMAND_SUCCESS;
   }
 
+#endif
+
   /**
    * @brief Check whether an IPv4 address is currently assigned to this host.
    *
@@ -441,7 +534,6 @@ namespace upnp {
       });
     });
   }
-#endif
 
   /**
    * @brief Delete a mapping, retrying from its old local client when required.
@@ -452,7 +544,7 @@ namespace upnp {
    * @param internal_client Internal client reported by the IGD, if available.
    * @return UPnP error code or MiniUPnPc command error.
    */
-  static int delete_upnp_mapping(const IGDdatas &data, const urls_t &urls, const mapping_t &mapping, const std::string_view internal_client) {
+  static int delete_upnp_mapping(const IGDdatas &data, const urls_t &urls, const mapping_t &mapping, [[maybe_unused]] const std::string_view internal_client) {
     auto err = UPNP_DeletePortMapping(
       urls->controlURL,
       data.first.servicetype,
@@ -472,82 +564,119 @@ namespace upnp {
   }
 
   /**
-   * @brief Remove an old Sunshine mapping that a broken IGD hides from the specific-entry query.
-   *
-   * @details Some IGDs return `NoSuchEntryInArray` for
-   * `GetSpecificPortMappingEntry` while `GetGenericPortMappingEntry` still
-   * exposes the entry. Enumerate the generic table only after an
-   * `AddPortMapping` conflict, and delete an entry only when its port tuple,
-   * wildcard remote host, internal port, and Sunshine description all match.
-   *
-   * @param data IGDdatas from UPNP_GetValidIGD().
-   * @param urls urls_t from UPNP_GetValidIGD().
-   * @param mapping Mapping Sunshine is trying to create.
-   * @return `true` when an owned stale entry was removed.
+   * @brief MiniUPnPc operations scoped to one IGD and one port tuple.
    */
-  static bool remove_stale_sunshine_mapping(const IGDdatas &data, const urls_t &urls, const mapping_t &mapping) {
-    // Generic mapping indexes are normally small, but keep a hard limit in
-    // case an IGD reports an invalid or maliciously large table.
-    constexpr unsigned int MAX_MAPPING_ENTRIES = 65536;
+  struct gateway_t {
+    const IGDdatas &data;  ///< Valid for one discovery cycle.
+    const urls_t &urls;  ///< Owned by the discovery worker.
+    const mapping_t &mapping;  ///< Port tuple to access.
 
-    for (unsigned int index = 0; index < MAX_MAPPING_ENTRIES; ++index) {
-      auto index_string = std::to_string(index);
-      std::array<char, 6> external_port {};
-      std::array<char, 16> internal_client {};
-      std::array<char, 6> internal_port {};
-      std::array<char, 4> protocol {};
-      std::array<char, 80> description {};
-      std::array<char, 4> enabled {};
-      std::array<char, 64> remote_host {};
-      std::array<char, 16> lease_duration {};
-
-      const auto err = UPNP_GetGenericPortMappingEntry(
-        urls->controlURL,
-        data.first.servicetype,
-        index_string.c_str(),
-        external_port.data(),
-        internal_client.data(),
-        internal_port.data(),
-        protocol.data(),
-        description.data(),
-        enabled.data(),
-        remote_host.data(),
-        lease_duration.data()
-      );
-
-      if (err == 713) {  // SpecifiedArrayIndexInvalid
-        return false;
-      }
-      if (err) {
-        BOOST_LOG(debug) << "Unable to enumerate UPnP port mappings after conflict: "sv << err;
-        return false;
-      }
-
-      if (std::strcmp(external_port.data(), mapping.port.wan.c_str()) || std::strcmp(protocol.data(), mapping.port.proto.c_str()) || remote_host[0] != '\0') {
-        continue;
-      }
-
-      if (!is_sunshine_mapping(mapping, internal_port.data(), description.data())) {
-        BOOST_LOG(debug) << "UPnP conflict was not identified as a Sunshine mapping for "sv
-                         << mapping.port.proto << ' ' << mapping.port.wan;
-        return false;
-      }
-
-      const auto delete_err = delete_upnp_mapping(data, urls, mapping, internal_client.data());
-      if (delete_err) {
-        BOOST_LOG(debug) << "Unable to remove stale Sunshine UPnP mapping for "sv
-                         << mapping.port.proto << ' ' << mapping.port.wan << ": "sv << delete_err;
-        return false;
-      }
-
-      BOOST_LOG(debug) << "Removed stale Sunshine UPnP mapping for "sv
-                       << mapping.port.proto << ' ' << mapping.port.wan << " to "sv << internal_client.data();
-      return true;
+    /**
+     * @brief Check whether a legacy target still belongs to this host.
+     * @param client Internal address reported by the IGD.
+     * @return Whether the OS still assigns this address.
+     */
+    bool local(std::string_view client) const {
+      return is_local_ipv4_address(client);
     }
 
-    BOOST_LOG(debug) << "UPnP mapping table exceeded the enumeration limit after conflict"sv;
-    return false;
-  }
+    /**
+     * @brief Query the wildcard rule for this protocol and external port.
+     * @param entry Destination for a successful lookup.
+     * @return MiniUPnPc result code.
+     */
+    int specific(entry_t &entry) const {
+      std::array<char, 16> client {};
+      std::array<char, 6> port {};
+      std::array<char, 80> description {};
+      std::array<char, 4> enabled {};
+      std::array<char, 16> duration {};
+      const auto result = UPNP_GetSpecificPortMappingEntry(
+        urls->controlURL,
+        data.first.servicetype,
+        mapping.port.wan.c_str(),
+        mapping.port.proto.c_str(),
+        nullptr,
+        client.data(),
+        port.data(),
+        description.data(),
+        enabled.data(),
+        duration.data()
+      );
+      if (result == UPNPCOMMAND_SUCCESS) {
+        entry = {client.data(), port.data(), description.data(), enabled[0] == '1', std::string_view {duration.data()} == "0"sv};
+      }
+      return result;
+    }
+
+    /**
+     * @brief Search the generic table for the exact wildcard external port and protocol.
+     * @return Matching entry, or no result if absent or enumeration failed.
+     */
+    std::optional<entry_t> generic() const {
+      constexpr unsigned int MAX_MAPPING_ENTRIES = 1024;
+      for (unsigned int index = 0; index < MAX_MAPPING_ENTRIES; ++index) {
+        std::array<char, 6> external_port {};
+        std::array<char, 16> client {};
+        std::array<char, 6> port {};
+        std::array<char, 4> protocol {};
+        std::array<char, 80> description {};
+        std::array<char, 4> enabled {};
+        std::array<char, 64> remote_host {};
+        std::array<char, 16> duration {};
+        const auto err = UPNP_GetGenericPortMappingEntry(
+          urls->controlURL,
+          data.first.servicetype,
+          std::to_string(index).c_str(),
+          external_port.data(),
+          client.data(),
+          port.data(),
+          protocol.data(),
+          description.data(),
+          enabled.data(),
+          remote_host.data(),
+          duration.data()
+        );
+        if (err) {
+          return std::nullopt;
+        }
+        if (external_port.data() == mapping.port.wan && protocol.data() == mapping.port.proto && !remote_host[0]) {
+          return entry_t {client.data(), port.data(), description.data(), enabled[0] == '1', std::string_view {duration.data()} == "0"sv};
+        }
+      }
+      return std::nullopt;
+    }
+
+    /**
+     * @brief Delete a verified entry, retrying from an old local IPv4 if needed.
+     * @param client Address from the verified entry.
+     * @return True on successful deletion.
+     */
+    bool remove(std::string_view client) const {
+      return delete_upnp_mapping(data, urls, mapping, client) == UPNPCOMMAND_SUCCESS;
+    }
+
+    /**
+     * @brief Request a tagged lease.
+     * @param lease Registration to send.
+     * @param permanent Whether the IGD required a zero lifetime.
+     * @return MiniUPnPc result code.
+     */
+    int add(const lease_t &lease, bool permanent) const {
+      const auto period = std::to_string(permanent ? 0 : PORT_MAPPING_LIFETIME.count());
+      return UPNP_AddPortMapping(
+        urls->controlURL,
+        data.first.servicetype,
+        mapping.port.wan.c_str(),
+        mapping.port.lan.c_str(),
+        lease.client.c_str(),
+        lease.description.c_str(),
+        mapping.port.proto.c_str(),
+        nullptr,
+        period.c_str()
+      );
+    }
+  };
 
   /**
    * This function is a wrapper around UPNP_GetValidIGD() that returns the status code. There is a pre-processor
@@ -610,6 +739,15 @@ namespace upnp {
     if (!is_valid_igd(status)) {
       BOOST_LOG(debug) << "No valid IPv4 IGD via adapter name ["sv << adapter_name
                        << "], IPv4 ["sv << address << "]: "sv << status_string(status);
+      return false;
+    }
+
+    if (!candidate_urls->controlURL || !candidate_urls->rootdescURL || !candidate_data.first.servicetype[0]) {
+      return false;
+    }
+    const auto source = adapter_address.empty() ? std::string {} : control_source(candidate_urls->controlURL);
+    if (!route_matches(adapter_address, candidate_lan_addr.data(), source)) {
+      BOOST_LOG(debug) << "Skipping IGD with different discovery, LAN or control route"sv;
       return false;
     }
 
@@ -731,251 +869,124 @@ namespace upnp {
     }
 
     /**
-     * @brief Maps a port via UPnP.
-     * @param data IGDdatas from UPNP_GetValidIGD()
-     * @param urls urls_t from UPNP_GetValidIGD()
-     * @param lan_addr Local IP address to map to
-     * @param mapping Information about port to map
-     * @return `true` on success.
-     */
-    bool map_upnp_port(const IGDdatas &data, const urls_t &urls, const std::string &lan_addr, const mapping_t &mapping) {
-      std::array<char, 16> intClient;
-      std::array<char, 6> intPort;
-      std::array<char, 80> desc;
-      std::array<char, 4> enabled;
-      std::array<char, 16> leaseDuration;
-      bool indefinite = false;
-
-      // First check if this port is already mapped successfully
-      BOOST_LOG(debug) << "Checking for existing UPnP port mapping for "sv << mapping.port.wan;
-      auto err = UPNP_GetSpecificPortMappingEntry(
-        urls->controlURL,
-        data.first.servicetype,
-        // In params
-        mapping.port.wan.c_str(),
-        mapping.port.proto.c_str(),
-        nullptr,
-        // Out params
-        intClient.data(),
-        intPort.data(),
-        desc.data(),
-        enabled.data(),
-        leaseDuration.data()
-      );
-      if (err == 714) {  // NoSuchEntryInArray
-        BOOST_LOG(debug) << "Mapping entry not found for "sv << mapping.port.wan;
-      } else if (err == UPNPCOMMAND_SUCCESS) {
-        // Some routers change the description, so we can't check that here
-        if (std::string_view {intClient.data()} == lan_addr) {
-          if (std::atoi(leaseDuration.data()) == 0) {
-            BOOST_LOG(debug) << "Static mapping entry found for "sv << mapping.port.wan;
-
-            // It's a static mapping, so we're done here
-            return true;
-          } else {
-            BOOST_LOG(debug) << "Mapping entry found for "sv << mapping.port.wan << " ("sv << leaseDuration.data() << " seconds remaining)"sv;
-          }
-        } else {
-          if (!is_sunshine_mapping(mapping, intPort.data(), desc.data())) {
-            BOOST_LOG(warning) << "UPnP conflict detected with: "sv << intClient.data();
-            return false;
-          }
-
-          BOOST_LOG(debug) << "Replacing stale Sunshine UPnP mapping for "sv
-                           << mapping.port.proto << ' ' << mapping.port.wan << " to "sv << intClient.data();
-
-          // Some UPnP IGDs won't let unauthenticated clients delete other conflicting port mappings
-          // for security reasons, but we will give it a try anyway.
-          err = delete_upnp_mapping(data, urls, mapping, intClient.data());
-          if (err) {
-            BOOST_LOG(error) << "Unable to delete conflicting UPnP port mapping: "sv << err;
-            return false;
-          }
-        }
-      } else {
-        BOOST_LOG(error) << "UPNP_GetSpecificPortMappingEntry() failed: "sv << err;
-
-        // If we get a strange error from the router, we'll assume it's some old broken IGDv1
-        // device and only use indefinite lease durations to hopefully avoid confusing it.
-        if (err != 606) {  // Unauthorized
-          indefinite = true;
-        }
-      }
-
-      // Add/update the port mapping
-      auto mapping_period = std::to_string(indefinite ? 0 : PORT_MAPPING_LIFETIME.count());
-      err = UPNP_AddPortMapping(
-        urls->controlURL,
-        data.first.servicetype,
-        mapping.port.wan.c_str(),
-        mapping.port.lan.c_str(),
-        lan_addr.data(),
-        mapping.description.c_str(),
-        mapping.port.proto.c_str(),
-        nullptr,
-        mapping_period.c_str()
-      );
-
-      if (err == 718 && remove_stale_sunshine_mapping(data, urls, mapping)) {  // ConflictInMappingEntry
-        BOOST_LOG(debug) << "Retrying UPnP mapping after stale-entry cleanup for "sv
-                         << mapping.port.proto << ' ' << mapping.port.wan;
-        err = UPNP_AddPortMapping(
-          urls->controlURL,
-          data.first.servicetype,
-          mapping.port.wan.c_str(),
-          mapping.port.lan.c_str(),
-          lan_addr.data(),
-          mapping.description.c_str(),
-          mapping.port.proto.c_str(),
-          nullptr,
-          mapping_period.c_str()
-        );
-      }
-
-      if (err != UPNPCOMMAND_SUCCESS && !indefinite) {
-        // This may be an old/broken IGD that doesn't like non-static mappings.
-        BOOST_LOG(debug) << "Trying static mapping after failure: "sv << err;
-        err = UPNP_AddPortMapping(
-          urls->controlURL,
-          data.first.servicetype,
-          mapping.port.wan.c_str(),
-          mapping.port.lan.c_str(),
-          lan_addr.data(),
-          mapping.description.c_str(),
-          mapping.port.proto.c_str(),
-          nullptr,
-          "0"
-        );
-      }
-
-      if (err) {
-        BOOST_LOG(error) << "Failed to map "sv << mapping.port.proto << ' ' << mapping.port.lan << ": "sv << err;
-        return false;
-      }
-
-      BOOST_LOG(debug) << "Successfully mapped "sv << mapping.port.proto << ' ' << mapping.port.lan;
-      return true;
-    }
-
-    /**
-     * @brief Unmaps all ports.
-     * @param urls urls_t from UPNP_GetValidIGD()
-     * @param data IGDdatas from UPNP_GetValidIGD()
-     */
-    void unmap_all_upnp_ports(const urls_t &urls, const IGDdatas &data) {
-      for (auto it = std::begin(mappings); it != std::end(mappings); ++it) {
-        auto status = UPNP_DeletePortMapping(
-          urls->controlURL,
-          data.first.servicetype,
-          it->port.wan.c_str(),
-          it->port.proto.c_str(),
-          nullptr
-        );
-
-        if (status && status != 714) {  // NoSuchEntryInArray
-          BOOST_LOG(warning) << "Failed to unmap "sv << it->port.proto << ' ' << it->port.lan << ": "sv << status;
-        } else if (status == 714) {
-          BOOST_LOG(debug) << "UPnP mapping was already absent for "sv << it->port.proto << ' ' << it->port.lan;
-        } else {
-          BOOST_LOG(debug) << "Successfully unmapped "sv << it->port.proto << ' ' << it->port.lan;
-        }
-      }
-    }
-
-    /**
-     * @brief Maintains UPnP port forwarding rules
+     * @brief Maintain per-port ownership through partial failures and route changes.
      */
     void upnp_thread_proc() {
       platf::set_thread_name("upnp");
       auto shutdown_event = mail::man->event<bool>(mail::shutdown);
-      bool mapped = false;
-      IGDdatas data;
-      IGDdatas mapped_data;
-      urls_t mapped_urls;
-      auto address_family = net::get_effective_address_family(net::af_from_enum_string(config::sunshine.address_family));
-      const bool adapter_filter_enabled =
-        !config::sunshine.upnp_adapters.empty() ||
-        !config::sunshine.upnp_adapter_blacklist.empty();
+      const auto path = std::filesystem::path {config::nvhttp.file_state + ".upnp.json"};
+      auto history = read_leases(path, mappings);
+      const lease_t missing {};
+      leases_t active;
+      urls_t active_urls;
+      IGDdatas active_data {};
+      std::string gateway;
+      bool complete = false;
+      bool dirty = false;
+      auto persist = [&]() {
+        if (dirty) {
+          dirty = !save_leases(path, history);
+          if (dirty) {
+            BOOST_LOG(warning) << "Could not persist UPnP registration history"sv;
+          }
+        }
+      };
+      auto cleanup = [&]() {
+        for (const auto &mapping : mappings) {
+          const auto key = lease_key(mapping);
+          const auto it = active.find(key);
+          if (it == active.end()) {
+            continue;
+          }
+          gateway_t igd {active_data, active_urls, mapping};
+          if (release(igd, it->second, gateway, mapping.port.lan)) {
+            history.erase(key);
+            dirty = true;
+          } else {
+            BOOST_LOG(debug) << "UPnP entry absent, changed or not removable: "sv << key;
+          }
+        }
+        active.clear();
+        persist();
+      };
 
-      // Refresh UPnP rules every few minutes. They can be lost if the router reboots,
-      // WAN IP address changes, or various other conditions.
+      const auto address_family = net::get_effective_address_family(net::af_from_enum_string(config::sunshine.address_family));
+      const bool filtered = !config::sunshine.upnp_adapters.empty() || !config::sunshine.upnp_adapter_blacklist.empty();
       do {
         urls_t urls;
+        IGDdatas data {};
         std::array<char, INET6_ADDRESS_STRLEN> lan_addr {};
         bool discovered = false;
-        std::string selected_adapter;
-        std::string selected_adapter_address;
-
-        if (!adapter_filter_enabled) {
-          // Preserve upstream MiniUPnPc automatic interface selection exactly when no filter is configured.
+        if (!filtered) {
           discovered = discover_ipv4_igd(nullptr, "automatic"sv, {}, urls, data, lan_addr);
         } else {
-          const auto targets = get_ipv4_discovery_targets();
-          for (const auto &target : targets) {
-            BOOST_LOG(debug) << "Trying IPv4 UPnP discovery on adapter name ["sv << target.adapter_name
-                             << "], IPv4 ["sv << target.address
-                             << "], native ID ["sv << target.adapter_id << ']';
-
+          for (const auto &target : get_ipv4_discovery_targets()) {
             if (discover_ipv4_igd(target.address.c_str(), target.adapter_name, target.address, urls, data, lan_addr)) {
-              selected_adapter = target.adapter_name;
-              selected_adapter_address = target.address;
+              BOOST_LOG(debug) << "Selected UPnP adapter: "sv << target.adapter_name << " ["sv << target.address << ']';
               discovered = true;
               break;
             }
           }
         }
-
         if (!discovered) {
-          BOOST_LOG(warning) << "Couldn't discover any IPv4 UPNP devices"sv;
+          complete = false;
+          BOOST_LOG(warning) << "Couldn't discover a usable IPv4 UPnP gateway"sv;
           continue;
         }
 
-        std::string lan_addr_str {lan_addr.data()};
-
-        BOOST_LOG(debug) << "Using valid IPv4 IGD: rootDesc ["sv << urls->rootdescURL
-                         << "], controlURL ["sv << urls->controlURL << ']';
-
-        if (!selected_adapter.empty()) {
-          BOOST_LOG(debug) << "Selected UPnP adapter: name ["sv << selected_adapter
-                           << "], IPv4 ["sv << selected_adapter_address << ']';
+        const std::string client {lan_addr.data()};
+        const auto id = std::string {urls->rootdescURL} + "\n" + urls->controlURL + "\n" + data.first.servicetype;
+        if (id != gateway) {
+          cleanup();
+          gateway = id;
+          complete = false;
         }
+        active_urls = std::move(urls);
+        active_data = data;
 
-        bool all_mapped = true;
-        for (auto it = std::begin(mappings); it != std::end(mappings) && !shutdown_event->peek(); ++it) {
-          if (!map_upnp_port(data, urls, lan_addr_str, *it)) {
-            all_mapped = false;
+        std::size_t successes = 0;
+        for (const auto &mapping : mappings) {
+          if (shutdown_event->peek()) {
+            break;
           }
+          const auto key = lease_key(mapping);
+          const auto it = history.find(key);
+          const auto &previous = it == history.end() ? missing : it->second;
+          const bool unchanged = previous.gateway == gateway && previous.client == client;
+          const auto description = unchanged ? previous.description :
+                                               mapping.description + " #" + crypto::rand_alphabet(12, "0123456789abcdef"sv);
+          const lease_t target {gateway, client, description};
+          gateway_t igd {active_data, active_urls, mapping};
+          auto registered = [&]() {
+            active[key] = target;
+            if (!unchanged) {
+              history[key] = target;
+              dirty = true;
+              persist();
+            }
+          };
+          if (!reconcile(igd, previous, target, mapping.port.lan, mapping.description, registered)) {
+            BOOST_LOG(debug) << "UPnP mapping unavailable or ownership unconfirmed: "sv << key;
+            continue;
+          }
+          ++successes;
         }
-
-        if (!all_mapped) {
-          BOOST_LOG(warning) << "Unable to establish all UPnP port mappings to "sv << lan_addr_str;
+        persist();
+        if (successes != mappings.size()) {
+          complete = false;
+          BOOST_LOG(warning) << "UPnP mapped "sv << successes << '/' << mappings.size() << " ports"sv;
           continue;
         }
-
-        if (!mapped) {
-          BOOST_LOG(info) << "Completed UPnP port mappings to "sv << lan_addr_str
-                          << " via rootDesc ["sv << urls->rootdescURL
-                          << "], controlURL ["sv << urls->controlURL << ']';
+        if (!complete) {
+          BOOST_LOG(info) << "Completed UPnP port mappings to "sv << client;
         }
-
-        // If we are listening on IPv6 and the IGD has an IPv6 firewall enabled, try to create IPv6 firewall pinholes
-        if (address_family == net::af_e::BOTH) {
-          if (create_ipv6_pinholes() && !mapped) {
-            // Only log the first time through
-            BOOST_LOG(info) << "Successfully opened IPv6 pinholes on the IGD"sv;
-          }
+        if (address_family == net::af_e::BOTH && create_ipv6_pinholes() && !complete) {
+          BOOST_LOG(info) << "Successfully opened IPv6 pinholes on the IGD"sv;
         }
-
-        mapped = true;
-        mapped_urls = std::move(urls);
-        mapped_data = data;
+        complete = true;
       } while (!shutdown_event->view(REFRESH_INTERVAL));
 
-      if (mapped) {
-        // Unmap ports upon termination
-        BOOST_LOG(info) << "Unmapping UPNP ports..."sv;
-        unmap_all_upnp_ports(mapped_urls, mapped_data);
-      }
+      cleanup();
     }
 
     std::vector<mapping_t> mappings;  ///< Port mappings Sunshine should keep registered with the gateway.

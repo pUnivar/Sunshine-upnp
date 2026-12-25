@@ -1,3 +1,4 @@
+import { flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src_assets/common/assets/web/Navbar.vue', () => ({
@@ -121,6 +122,30 @@ describe('fileBrowserConfirm – extension validation', () => {
   })
 })
 
+describe('performCoverSearch', () => {
+  it('loads the search bucket and game record from the published GameDB site', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ 72: { name: 'Portal 2' } }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: 72,
+          name: 'Portal 2',
+          cover: { url: '//images.igdb.com/igdb/image/upload/t_thumb/portal.jpg' },
+        }),
+      })
+    vi.stubGlobal('fetch', request)
+    const ctx = { coverSearchQuery: 'Portal 2' }
+
+    Apps.methods.performCoverSearch.call(ctx)
+    await flushPromises()
+
+    expect(request).toHaveBeenNthCalledWith(1, 'https://app.lizardbyte.dev/GameDB/buckets/po.json')
+    expect(request).toHaveBeenNthCalledWith(2, 'https://app.lizardbyte.dev/GameDB/games/72.json')
+    expect(ctx.coverCandidates).toMatchObject([{ name: 'Portal 2', key: 'igdb_72' }])
+  })
+})
+
 describe('save – cover image validation', () => {
   it('blocks a manually typed non-PNG image path', () => {
     const ctx = saveContext('/covers/cover.jpg')
@@ -154,12 +179,23 @@ describe('save – cover image validation', () => {
     )
   })
 
-  it('submits when the image path is empty', () => {
+  it('submits when the image path is empty and leaves the letter cover as the default', () => {
     const ctx = saveContext('')
 
     Apps.methods.save.call(ctx)
 
     expect(ctx.editFormError).toBe('')
+    expect(ctx.editForm['image-path']).toBeUndefined()
+    expect(apiFetch).toHaveBeenCalledOnce()
+  })
+
+  it('submits when the image path is missing', () => {
+    const ctx = saveContext(null)
+
+    expect(() => Apps.methods.save.call(ctx)).not.toThrow()
+
+    expect(ctx.editFormError).toBe('')
+    expect(ctx.editForm['image-path']).toBeUndefined()
     expect(apiFetch).toHaveBeenCalledOnce()
   })
 

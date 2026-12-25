@@ -6,6 +6,8 @@
 
 // standard includes
 #include <optional>
+#include <string>
+#include <vector>
 
 // local includes
 #include "src/platform/common.h"
@@ -19,6 +21,39 @@ namespace egl {
 }
 
 namespace platf::x11 {
+  /**
+   * @brief Preserve RandR output order for capture but offer only active outputs in the Web UI.
+   */
+  struct output_names_t {
+    std::vector<std::string> all;  ///< All connectors, including inactive ones, for numeric selections.
+    std::vector<std::string> active;  ///< Outputs with a CRTC assigned.
+
+    /**
+     * @brief Record a connector from the current RandR probe.
+     * @param name RandR output name.
+     * @param enabled Whether a CRTC drives this output.
+     */
+    void add(const char *name, bool enabled) {
+      all.emplace_back(name);
+      if (enabled) {
+        active.emplace_back(name);
+      }
+    }
+
+    /**
+     * @brief Return the original capture list and optionally update the Web UI cache.
+     * @param update_cache False for a fallback probe when a preferred backend already provided names.
+     * @return All RandR output names in their original order.
+     */
+    std::vector<std::string> take_names(bool update_cache) &&;
+  };
+
+  /**
+   * @brief Enumerate X11 capture and Web UI display names in one RandR probe.
+   * @return Both lists, empty if the probe fails.
+   */
+  output_names_t query_outputs();
+
   struct cursor_ctx_raw_t;
   /**
    * @brief Release cursor context resources.
@@ -81,4 +116,15 @@ namespace platf::x11 {
    * @return Constructed display object.
    */
   xdisplay_t make_display();
+
+#ifdef SUNSHINE_TESTS
+  /**
+   * @brief Make RandR queries return NULL, as they do when an X request fails.
+   *
+   * @param screen_resources_failures Number of upcoming screen resources queries that fail; negative fails all of them.
+   * @param fail_crtc_info Whether CRTC info queries fail.
+   * @return 0 on success, or nonzero when the X11 libraries could not be loaded.
+   */
+  int fail_randr_for_testing(int screen_resources_failures, bool fail_crtc_info);
+#endif
 }  // namespace platf::x11

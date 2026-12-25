@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <format>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -140,7 +142,15 @@ namespace proc {
     // If the cmd path is not an absolute path, resolve it using our PATH variable
     boost::filesystem::path cmd_path(parts.at(0));
     if (!cmd_path.is_absolute()) {
-      cmd_path = boost::process::v1::search_path(parts.at(0));
+      // Search the child's PATH. Boost's default search list reads this process's environment through a
+      // std::locale("") on POSIX, which throws when an LC_* variable names a locale that is not installed.
+      if (const auto path_var = env.find("PATH"); path_var != env.end()) {
+        const auto path_entries = path_var->to_vector();
+        const std::vector<boost::filesystem::path> search_dirs {path_entries.begin(), path_entries.end()};
+        cmd_path = boost::process::v1::search_path(parts.at(0), search_dirs);
+      } else {
+        cmd_path = boost::process::v1::search_path(parts.at(0));
+      }
       if (cmd_path.empty()) {
         BOOST_LOG(error) << "Unable to find executable ["sv << parts.at(0) << "]. Is it in your PATH?"sv;
         return boost::filesystem::path();
@@ -153,21 +163,70 @@ namespace proc {
     return cmd_path.parent_path();
   }
 
-  std::string prepare_command(const std::string &command) {
+  std::string prepare_command(const std::string &command, [[maybe_unused]] const boost::process::v1::environment &env) {
 #ifdef SUNSHINE_BUILD_FLATPAK
     constexpr auto host_command_prefix = "flatpak-spawn --host "sv;
     const auto stripped_command = boost::trim_copy(command);
-    if (stripped_command.empty() || stripped_command.starts_with(host_command_prefix)) {
-      if (!stripped_command.empty()) {
-        BOOST_LOG(warning) << "Command ["sv << stripped_command << "] already includes [flatpak-spawn --host], which is no longer required for Flatpak builds."sv;
-      }
-      return stripped_command;
+    if (stripped_command.empty()) {
+      return {};
     }
 
-    return std::string {host_command_prefix} + stripped_command;
+    std::string_view target {stripped_command};
+    if (target.starts_with(host_command_prefix)) {
+      BOOST_LOG(warning) << "Command ["sv << stripped_command << "] already includes [flatpak-spawn --host], which is no longer required for Flatpak builds."sv;
+      target.remove_prefix(host_command_prefix.size());
+    }
+
+    // The host helper starts with its own environment. Only forward numeric display
+    // settings so client names and other free-form values never become launcher arguments.
+    std::string result {host_command_prefix};
+    for (const auto *name : {"SUNSHINE_CLIENT_WIDTH", "SUNSHINE_CLIENT_HEIGHT", "SUNSHINE_CLIENT_FPS"}) {
+      if (const auto entry = env.find(name); entry != env.end()) {
+        const auto value = entry->to_string();
+        if (!value.empty() && value.find_first_not_of("0123456789") == std::string::npos) {
+          result += std::format("--env={}={} ", name, value);
+        }
+      }
+    }
+    result += target;
+    return result;
 #else
     return command;
 #endif
+  }
+
+  /**
+   * @brief Check a prep-command launch and wait for successful completion.
+   *
+   * @param child Process returned by the prep-command launch, or an empty child on failure.
+   * @param command Command line used for logging.
+   * @param ec Launch error, updated by the wait or cleared when permission denial is allowed.
+   * @param allow_permission_denied Whether a permission-denied launch may be skipped for Desktop access before login.
+   * @return True if the command succeeded or its permission-denied launch was allowed.
+   */
+  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied) {
+    if (ec) {
+      BOOST_LOG(error) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
+      // User impersonation can fail before anyone signs in after a reboot. Allow Desktop access
+      // without waiting on the child that never started or passing its launch error to later commands.
+      if (allow_permission_denied && ec == std::errc::permission_denied) {
+        ec.clear();
+        return true;
+      }
+      return false;
+    }
+
+    child.wait(ec);
+    if (ec) {
+      BOOST_LOG(error) << '[' << command << "] wait failed with error code ["sv << ec << ']';
+      return false;
+    }
+    auto ret = child.exit_code();
+    if (ret != 0) {
+      BOOST_LOG(error) << '[' << command << "] exited with code ["sv << ret << ']';
+      return false;
+    }
+    return true;
   }
 
   int proc_t::execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
@@ -242,42 +301,25 @@ namespace proc {
         continue;
       }
 
-      const auto command = prepare_command(cmd.do_cmd);
+      const auto command = prepare_command(cmd.do_cmd, _env);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(command, working_dir, _env, _pipe.get(), ec, {.elevated = cmd.elevated, .interactive = true});
 
-      if (ec) {
-        BOOST_LOG(error) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
-        // We don't want any prep commands failing launch of the desktop.
-        // This is to prevent the issue where users reboot their PC and need to log in with Sunshine.
-        // permission_denied is typically returned when the user impersonation fails, which can happen when user is not signed in yet.
-        if (!(_app.cmd.empty() && ec == std::errc::permission_denied)) {
-          return -1;
-        }
-      }
-
-      child.wait(ec);
-      if (ec) {
-        BOOST_LOG(error) << '[' << command << "] wait failed with error code ["sv << ec << ']';
-        return -1;
-      }
-      auto ret = child.exit_code();
-      if (ret != 0) {
-        BOOST_LOG(error) << '[' << command << "] exited with code ["sv << ret << ']';
+      if (!wait_for_prep_command(child, command, ec, _app.cmd.empty())) {
         return -1;
       }
     }
 
     for (auto &cmd : _app.detached) {
-      const auto command = prepare_command(cmd);
+      const auto command = prepare_command(cmd, _env);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << working_dir << ']';
-      auto child = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(command, working_dir, _env, _pipe.get(), ec, {.elevated = _app.elevated, .interactive = true});
       if (ec) {
         BOOST_LOG(warning) << "Couldn't spawn ["sv << command << "]: System: "sv << ec.message();
       } else {
@@ -289,12 +331,12 @@ namespace proc {
       BOOST_LOG(info) << "Executing [Desktop]"sv;
       placebo = true;
     } else {
-      const auto command = prepare_command(_app.cmd);
+      const auto command = prepare_command(_app.cmd, _env);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << working_dir << ']';
-      _process = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, &_process_group);
+      _process = platf::run_command(command, working_dir, _env, _pipe.get(), ec, {.elevated = _app.elevated, .interactive = true, .group = &_process_group});
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
         return -1;
@@ -315,7 +357,11 @@ namespace proc {
     // calls to bp::wait() and platf::process_group_running() which both
     // invoke waitpid() under the hood.
     auto reaper = util::fail_guard([]() {
-      while (waitpid(-1, nullptr, WNOHANG) > 0);
+      // Defer cleanup to the next poll while a version probe owns its exit status.
+      const std::unique_lock lock(platf::child_reaper_mutex(), std::try_to_lock);
+      if (lock) {
+        while (waitpid(-1, nullptr, WNOHANG) > 0);
+      }
     });
 #endif
 
@@ -358,12 +404,12 @@ namespace proc {
         continue;
       }
 
-      const auto command = prepare_command(cmd.undo_cmd);
+      const auto command = prepare_command(cmd.undo_cmd, _env);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(command, working_dir, _env, _pipe.get(), ec, {.elevated = cmd.elevated, .interactive = true});
 
       if (ec) {
         BOOST_LOG(warning) << "System: "sv << ec.message();
@@ -568,6 +614,7 @@ namespace proc {
 
   /**
    * @brief Validate app image path.
+   * @details Use the default image when the configured path cannot be accessed or fails PNG validation.
    */
   std::string validate_app_image_path(std::string app_image_path) {
     if (app_image_path.empty()) {
@@ -584,7 +631,8 @@ namespace proc {
     }
 
     // check if image is in assets directory
-    if (auto full_image_path = std::filesystem::path(SUNSHINE_ASSETS_DIR) / app_image_path; std::filesystem::exists(full_image_path)) {
+    std::error_code code;
+    if (auto full_image_path = std::filesystem::path(SUNSHINE_ASSETS_DIR) / app_image_path; std::filesystem::exists(full_image_path, code)) {
       // Validate PNG signature
       if (!check_valid_png(full_image_path)) {
         BOOST_LOG(warning) << "Invalid PNG file at path ["sv << full_image_path << ']';
@@ -599,7 +647,7 @@ namespace proc {
     }
 
     // check if specified image exists
-    if (std::error_code code; !std::filesystem::exists(app_image_path, code)) {
+    if (!std::filesystem::exists(app_image_path, code)) {
       // return default box image if image does not exist
       BOOST_LOG(warning) << "Couldn't find app image at path ["sv << app_image_path << ']';
       return DEFAULT_APP_IMAGE_PATH;

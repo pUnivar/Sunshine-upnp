@@ -435,7 +435,8 @@ TEST(SetEnetAddressTest, ResolvesHostName) {
 TEST(SetEnetAddressTest, RejectsUnresolvableHostName) {
   ENetAddress addr {};
 
-  EXPECT_FALSE(net::set_enet_address(addr, "sunshine-test.invalid", 47999));
+  // A DNS proxy may synthesize an address even for .invalid. Reject malformed input locally.
+  EXPECT_FALSE(net::set_enet_address(addr, "[::invalid]", 47999));
 }
 
 /**
@@ -463,7 +464,7 @@ TEST_F(BindAddressTest, HostCreateBindsIpv6Wildcard) {
  * @brief Test that host_create returns an empty handle when the bind address cannot be resolved.
  */
 TEST_F(BindAddressTest, HostCreateReturnsEmptyHandleForUnresolvableAddress) {
-  config::sunshine.bind_address = "sunshine-test.invalid";
+  config::sunshine.bind_address = "[::invalid]";
 
   ENetAddress addr {};
   const auto host = net::host_create(net::af_e::IPV4, addr, 0);

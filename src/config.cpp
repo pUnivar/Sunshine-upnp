@@ -68,7 +68,7 @@ namespace config {
 
 #ifdef _WIN32
   // Local fork default derived from the adapters present on the validation host. The upstreamable default is empty.
-  constexpr auto local_upnp_adapter_blacklist = "Mihomo|Meta Tunnel|Netease UU|TAP-Win32|Hyper-V|vEthernet";
+  constexpr auto local_upnp_adapter_blacklist = "Mihomo|Meta Tunnel|Netease UU|TAP-Win32|Hyper-V|vEthernet|Tailscale|KM-TEST";
 #else
   constexpr auto local_upnp_adapter_blacklist = "";
 #endif

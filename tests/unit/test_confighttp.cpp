@@ -1507,7 +1507,7 @@ TEST_F(WebUiProductionRoutesTest, AdapterSettingsRoundTrip) {
     const auto initial = nlohmann::json::parse(get(api + "config")->content.string());
     EXPECT_EQ(initial.at("upnp_adapter_blacklist"), config::sunshine.upnp_adapter_blacklist);
 #ifdef _WIN32
-    EXPECT_EQ(initial.at("upnp_adapter_blacklist"), "Mihomo|Meta Tunnel|Netease UU|TAP-Win32|Hyper-V|vEthernet");
+    EXPECT_EQ(initial.at("upnp_adapter_blacklist"), "Mihomo|Meta Tunnel|Netease UU|TAP-Win32|Hyper-V|vEthernet|Tailscale|KM-TEST");
 #endif
     EXPECT_EQ(initial.at("update_defaults").at("command"), "");
     EXPECT_FALSE(config::sunshine.updates.command_enabled);

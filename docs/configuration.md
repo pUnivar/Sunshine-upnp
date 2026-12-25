@@ -1895,6 +1895,9 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             uses the first one that discovers a valid IGD. Explicit selection is strict: if a configured
             adapter is missing or unavailable, Sunshine does not fall back to an unselected interface.
             Leave this empty to use all eligible adapters when a blacklist is configured.
+            When filtering is active, the IGD's LAN address and the system route to its control
+            endpoint must agree with the discovery address. Otherwise Sunshine tries the next candidate.
+            IPv6 pinholes use separate discovery.
         </td>
     </tr>
     <tr>
@@ -1925,7 +1928,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Default</td>
         <td colspan="2">
             This Windows fork defaults to
-            <code>Mihomo|Meta Tunnel|Netease UU|TAP-Win32|Hyper-V|vEthernet</code>, based on the validation
+            <code>Mihomo|Meta Tunnel|Netease UU|TAP-Win32|Hyper-V|vEthernet|Tailscale|KM-TEST</code>, based on the validation
             host's actual adapters. The upstreamable default is empty.
         </td>
     </tr>
@@ -1936,6 +1939,14 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             @endcode</td>
     </tr>
 </table>
+
+Sunshine appends a random tag to each new IPv4 mapping description and stores the gateway,
+internal address and tag in a separate file next to `file_state` with the suffix `.upnp.json`.
+Keep this file with its host. Do not share it between installations. A missing or unreadable
+record prevents automatic recovery of tagged mappings after a crash. Legacy untagged rules
+are migrated only when the expected ports, protocol and description match and the internal
+address is still assigned locally. A gateway that rewrites descriptions or hides entries from
+both queries may require manual cleanup. Check the gateway table before removing any such rule.
 
 ### address_family
 

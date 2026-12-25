@@ -95,7 +95,7 @@ namespace {
       if (permanent && !unlimited) {
         return 725;
       }
-      if (slot && (slot->client != lease.client || slot->description != lease.description)) {
+      if (slot && (slot->client != lease.client || slot->port != "48010" || slot->description != lease.description)) {
         return 718;
       }
       slot = entry_t {lease.client, "48010", rewrite ? "other" : lease.description, true, unlimited};

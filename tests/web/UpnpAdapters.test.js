@@ -76,6 +76,18 @@ describe('UPnP adapter settings after the SPA migration', () => {
     wrapper.unmount()
   })
 
+  it('preserves ordered Chinese names, IDs and addresses when saving another option', async () => {
+    const selectors = '以太网,wifi-id,192.0.2.11'
+    const context = {
+      serialize: () => ({ locale: 'zh', upnp_adapters: selectors, upnp_adapter_blacklist: 'Meta Tunnel' }),
+      tabs: configTabs,
+    }
+    expect(await Config.methods.save.call(context)).toBe(true)
+    expect(JSON.parse(fetch.mock.calls.at(-1)[1].body)).toEqual({
+      locale: 'zh', upnp_adapters: selectors, upnp_adapter_blacklist: 'Meta Tunnel',
+    })
+  })
+
   it('saves an explicit empty blacklist while removing ordinary defaults', async () => {
     const context = {
       serialize: () => ({ upnp: 'disabled', upnp_adapters: '', upnp_adapter_blacklist: '' }),

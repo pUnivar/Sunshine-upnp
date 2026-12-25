@@ -6,6 +6,9 @@
 // test includes
 #include "../tests_common.h"
 
+// standard includes
+#include <cstdlib>
+
 // local includes
 #include <src/audio.h>
 #include <src/rtsp.h>
@@ -116,6 +119,9 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 TEST_P(AudioTest, TestEncode) {
+  if (std::getenv("SUNSHINE_PRESERVE_DESKTOP")) {
+    GTEST_SKIP() << "Remote session: avoid changing the host audio endpoint";
+  }
   std::jthread timer([this] {
     // Terminate the audio capture after 100 ms
     std::this_thread::sleep_for(100ms);

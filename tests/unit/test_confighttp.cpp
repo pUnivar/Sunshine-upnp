@@ -189,6 +189,7 @@ protected:
     // Set up server
     server = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTPS>>(cert_file.string(), key_file.string());
     server->config.port = 0;  // OS assigns port
+    server->config.address = "127.0.0.1";
     server->config.reuse_address = true;
     server->config.timeout_request = 5;
     server->config.timeout_content = 300;
@@ -1436,6 +1437,7 @@ protected:
 
     production_server = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTPS>>(cert_file.string(), key_file.string());
     production_server->config.port = 0;
+    production_server->config.address = "127.0.0.1";
     production_server->config.reuse_address = true;
     production_server->config.timeout_request = 5;
     confighttp::register_web_ui_routes(*production_server);
@@ -1474,6 +1476,68 @@ protected:
     EXPECT_EQ(response->header.find("Location")->second, location) << path;
   }
 };
+
+/**
+ * @brief Exercise adapter authentication and two blacklist saves through the real HTTPS routes.
+ */
+TEST_F(WebUiProductionRoutesTest, AdapterSettingsRoundTrip) {
+  const auto file = std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / "adapter-roundtrip.conf";
+  ASSERT_FALSE(std::filesystem::exists(file));
+  const auto restore = util::fail_guard([&, original = config::sunshine.config_file]() {
+    stop_production_server();
+    config::sunshine.config_file = original;
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+  });
+  config::sunshine.config_file = file.string();
+  for (const std::string base : {"", "/sunshine"}) {
+    std::ofstream(file) << "upnp = enabled\n";
+    ASSERT_NO_FATAL_FAILURE(start_production_server(base));
+    const auto api = base + "/api/";
+    expect_page(base + "/config", base + "/");
+    expect_page(base + "/pin", base + "/");
+    for (const auto endpoint : {"audio-sinks", "displays", "pin"}) {
+      EXPECT_EQ(get(api + endpoint, false)->status_code, "401 Unauthorized");
+      EXPECT_EQ(get(api + endpoint)->status_code, "200 OK");
+    }
+    ASSERT_EQ(get(api + "network-adapters", false)->status_code, "401 Unauthorized");
+    const auto adapters = get(api + "network-adapters");
+    ASSERT_EQ(adapters->status_code, "200 OK");
+    EXPECT_TRUE(nlohmann::json::parse(adapters->content.string()).at("adapters").is_array());
+    const auto initial = nlohmann::json::parse(get(api + "config")->content.string());
+    EXPECT_EQ(initial.at("upnp_adapter_blacklist"), config::sunshine.upnp_adapter_blacklist);
+#ifdef _WIN32
+    EXPECT_EQ(initial.at("upnp_adapter_blacklist"), "Mihomo|Meta Tunnel|Netease UU|TAP-Win32|Hyper-V|vEthernet");
+#endif
+    EXPECT_EQ(initial.at("update_defaults").at("command"), "");
+    EXPECT_FALSE(config::sunshine.updates.command_enabled);
+    EXPECT_EQ(config::sunshine.updates.interval, 0);
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Origin", "https://example.invalid");
+    ASSERT_EQ(production_client->request("POST", api + "config", "{}", headers)->status_code, "400 Bad Request");
+    const std::string selectors = "以太网,native-id,192.0.2.11";
+    for (int pass = 0; pass < 2; ++pass) {
+      const auto token = nlohmann::json::parse(get(api + "csrf-token")->content.string());
+      headers.erase("X-CSRF-Token");
+      headers.emplace("X-CSRF-Token", token.at("csrf_token").get<std::string>());
+      const nlohmann::json data = {{"upnp_adapters", selectors}, {"upnp_adapter_blacklist", ""}, {"update_defaults", initial.at("update_defaults")}, {"other", nullptr}, {"bind_address", ""}};
+      ASSERT_EQ(production_client->request("POST", api + "config", data.dump(), headers)->status_code, "200 OK");
+      std::ifstream input(file);
+      const std::string disk {std::istreambuf_iterator<char>(input), {}};
+      EXPECT_EQ(disk.find("update_defaults"), std::string::npos);
+      const auto parsed = config::parse_config(disk);
+      ASSERT_EQ(parsed.size(), 2u);
+      EXPECT_TRUE(parsed.at("upnp_adapter_blacklist").empty());
+      const auto body = nlohmann::json::parse(get(api + "config")->content.string());
+      EXPECT_EQ(body.at("upnp_adapter_blacklist"), "");
+      EXPECT_EQ(body.at("upnp_adapters"), selectors);
+      EXPECT_EQ(body.at("update_defaults"), initial.at("update_defaults"));
+    }
+    stop_production_server();
+  }
+}
 
 // Test: the "/welcome" base path serves Home on its landing page instead of redirecting to itself
 TEST_F(WebUiProductionRoutesTest, WelcomeBasePathServesHomeWhenCredentialsExist) {

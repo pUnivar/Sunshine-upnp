@@ -924,6 +924,9 @@ protected:
 };
 
 TEST_F(SystemTrayVisualTest, CapturesIconTooltipNotificationsAndMenu) {
+  if (std::getenv("SUNSHINE_PRESERVE_DESKTOP")) {
+    GTEST_SKIP() << "Remote session: avoid capturing the active desktop or moving the host pointer";
+  }
   std::string unavailable_reason;
   if (!screenshot::is_available(&unavailable_reason)) {
     GTEST_SKIP() << "Screenshot tooling is unavailable: " << unavailable_reason;

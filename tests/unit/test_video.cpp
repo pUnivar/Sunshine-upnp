@@ -262,8 +262,35 @@ TEST(NvencAvcodecOptionsTest, Av1FallbackRestoresAutomaticTiles) {
 #endif
 
 TEST_P(EncoderTest, ValidateEncoder) {
-  // todo:: test something besides fixture setup
+#ifdef _WIN32
+  if (GetParam() == &video::nvenc) {
+    EXPECT_TRUE(video::nvenc.hevc[video::encoder_t::PASSED]);
+  }
+#endif
 }
+
+#ifdef _WIN32
+namespace video {
+  void reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config);
+  int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config);
+}  // namespace video
+
+/**
+ * @brief Require a real NVENC HEVC SDR IDR packet on the candidate evaluation GPU.
+ */
+TEST_F(PlatformTestSuite, CandidateHevcSdr32Mbps) {
+  const auto restore = util::fail_guard([preset = config::video.nv.quality_preset]() {
+    config::video.nv.quality_preset = preset;
+  });
+  config::video.nv.quality_preset = 4;
+  const video::config_t request {1920, 1080, 60, 6000, 32000, 1, 0, 2, video::format_hevc, 0, 0, 0};
+  std::shared_ptr<platf::display_t> display;
+  video::reset_display(display, video::nvenc.platform_formats->dev_type, "", request);
+  ASSERT_TRUE(display);
+  ASSERT_TRUE(display->is_codec_supported(video::nvenc.hevc.name, request));
+  ASSERT_GE(video::validate_config(display, video::nvenc, request), 0);
+}
+#endif
 
 /**
  * @brief Parameterized coverage for effective H.264 profile selection.

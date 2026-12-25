@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <optional>
 #include <thread>
 
@@ -106,6 +107,9 @@ namespace {
 struct MouseHIDTest: PlatformTestSuite, testing::WithParamInterface<util::point_t> {
   void SetUp() override {
     BaseTest::SetUp();
+    if (std::getenv("SUNSHINE_PRESERVE_DESKTOP")) {
+      GTEST_SKIP() << "Remote session: avoid moving the host pointer";
+    }
   }
 
   void TearDown() override {

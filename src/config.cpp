@@ -1002,6 +1002,8 @@ namespace config {
     std::optional<std::pair<std::string, std::string>>>
     /**
      * @brief Parse one `name = value` configuration entry.
+     * @details An empty UPnP adapter blacklist disables the local default, even when
+     *          the Web UI writes a space after the equals sign or a comment follows.
      *
      * @param begin Iterator or pointer marking the start of the input range.
      * @param end Iterator or pointer marking the end of the input range.
@@ -1021,13 +1023,15 @@ namespace config {
     auto end_name = std::find_if_not(std::make_reverse_iterator(eq), std::make_reverse_iterator(begin), space_tab).base();
     auto begin_val = std::find_if_not(eq + 1, endc, space_tab);
 
-    if (begin_val == endl) {
+    if (begin_val == endc) {
       const auto name = to_string(begin, end_name);
       if (name == "upnp_adapter_blacklist") {
-        // An explicit empty blacklist disables the local host default. Other empty values retain legacy parsing.
         return std::make_pair(endl, std::make_pair(name, std::string {}));
       }
-      return std::make_pair(endl, std::nullopt);
+      // Preserve the existing parsing of other options.
+      if (begin_val == endl) {
+        return std::make_pair(endl, std::nullopt);
+      }
     }
 
     // Lists might contain newlines

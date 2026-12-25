@@ -91,6 +91,29 @@ TEST_F(UpnpAdapterConfigTest, ExplicitEmptyBlacklistDisablesLocalDefault) {
   EXPECT_TRUE(config::sunshine.upnp_adapter_blacklist.empty());
 }
 
+/**
+ * @brief The Web UI writes a space after '=' even when the blacklist is cleared.
+ */
+TEST_F(UpnpAdapterConfigTest, WebUiEmptyBlacklistDoesNotBecomeASpaceRegex) {
+  config::sunshine.upnp_adapter_blacklist = "host-default";
+  config::apply_config_for_test("upnp_adapter_blacklist = \r\nupnp_adapters = Ethernet\r\n");
+
+  EXPECT_TRUE(config::sunshine.upnp_adapter_blacklist.empty());
+  EXPECT_EQ((std::vector<std::string> {"Ethernet"}), config::sunshine.upnp_adapters);
+}
+
+/**
+ * @brief Distinguish an omitted blacklist, an empty value and a pattern containing spaces.
+ */
+TEST(UpnpAdapterParsingTest, PreservesBlacklistSemantics) {
+  const auto key = "upnp_adapter_blacklist";
+  EXPECT_FALSE(config::parse_config("upnp_adapters = Ethernet\n").contains(key));
+  EXPECT_EQ("", config::parse_config("upnp_adapter_blacklist = \n").at(key));
+  EXPECT_EQ("", config::parse_config("upnp_adapter_blacklist =\t # cleared\n").at(key));
+  EXPECT_EQ("Meta Tunnel", config::parse_config("upnp_adapter_blacklist = Meta Tunnel\n").at(key));
+  EXPECT_FALSE(config::parse_config("upnp_adapters =\n").contains("upnp_adapters"));
+}
+
 TEST(NetworkClassificationTest, DeducedNetworkListsPreserveAddressScopes) {
   EXPECT_EQ(net::from_address("127.0.0.1"), net::PC);
   EXPECT_EQ(net::from_address("192.168.1.2"), net::LAN);

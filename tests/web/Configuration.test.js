@@ -59,6 +59,20 @@ describe('package update defaults', () => {
     return { wrapper, save }
   }
 
+  it('distinguishes a missing adapter blacklist from an explicit empty override', async () => {
+    const { wrapper, save } = await mountConfig({ platform: 'windows' })
+    expect(await save()).toEqual({})
+    wrapper.vm.config.upnp_adapter_blacklist = 'Tunnel'
+    expect(await save()).toEqual({ upnp_adapter_blacklist: 'Tunnel' })
+    wrapper.vm.config.upnp_adapter_blacklist = ''
+    expect(await save()).toEqual({ upnp_adapter_blacklist: '' })
+    wrapper.unmount()
+
+    const reloaded = await mountConfig({ platform: 'windows', upnp_adapter_blacklist: '' })
+    expect(await reloaded.save()).toEqual({ upnp_adapter_blacklist: '' })
+    reloaded.wrapper.unmount()
+  })
+
   it('shows the package defaults without saving or enabling them', async () => {
     const { wrapper, save } = await mountConfig()
     const enabled = wrapper.get('#update_command_enabled')

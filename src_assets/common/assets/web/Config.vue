@@ -318,7 +318,8 @@
           // Populate default values from tabs options
           this.tabs.forEach(tab => {
             Object.keys(tab.options).forEach(optionKey => {
-              if (this.config[optionKey] === undefined) {
+              // An absent blacklist must stay absent until edited. An empty string disables the package default.
+              if (optionKey !== "upnp_adapter_blacklist" && this.config[optionKey] === undefined) {
                 // Make sure to copy by value
                 this.config[optionKey] = structuredClone(toRaw(tab.options[optionKey]));
               }
